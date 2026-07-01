@@ -1,0 +1,522 @@
+-- TABELAS DO NEGÓCIO
+
+-- 1. FORNECEDOR
+CREATE TABLE Fornecedor (
+    id_fornecedor   NUMBER GENERATED ALWAYS AS IDENTITY,  -- Preenche automaticamente e não pode ser alterado
+    nome_fornecedor VARCHAR2(100) NOT NULL,
+    cnpj            VARCHAR2(14) NOT NULL,
+    telefone        VARCHAR2(15),
+    email           VARCHAR2(100),
+    endereco        VARCHAR2(200),
+    CONSTRAINT pk_fornecedor PRIMARY KEY (id_fornecedor),
+    CONSTRAINT uk_fornecedor_cnpj UNIQUE (cnpj),          -- Proíbe dois fornecedores com o mesmo CNPJ
+    CONSTRAINT chk_fornec_cnpj_len CHECK (LENGTH(cnpj) = 14) -- Garante que o CNPJ tenha exatamente 14 caracteres
+);
+
+-- 2. PRODUTO
+CREATE TABLE Produto (
+    id_produto    NUMBER GENERATED ALWAYS AS IDENTITY,
+    id_fornecedor NUMBER NOT NULL,
+    marca         VARCHAR2(50) NOT NULL,
+    categoria     VARCHAR2(50) NOT NULL,
+    preco         NUMBER(10,2) NOT NULL,
+    CONSTRAINT pk_produto PRIMARY KEY (id_produto),
+    CONSTRAINT fk_produto_fornecedor FOREIGN KEY (id_fornecedor) 
+        REFERENCES Fornecedor(id_fornecedor),
+    CONSTRAINT chk_produto_preco CHECK (preco >= 0)       -- Nenhum produto pode ter o preço negativo
+);
+
+-- 3. ESTOQUE
+CREATE TABLE Estoque (
+    id_estoque   NUMBER GENERATED ALWAYS AS IDENTITY,
+    id_produto   NUMBER NOT NULL,
+    quantidade   NUMBER NOT NULL,
+    data_entrada DATE DEFAULT SYSDATE NOT NULL,
+    CONSTRAINT pk_estoque PRIMARY KEY (id_estoque),
+    CONSTRAINT uk_estoque_produto UNIQUE (id_produto),    -- Evita ter múltiplas linhas de estoque para o mesmo produto
+    CONSTRAINT fk_estoque_produto FOREIGN KEY (id_produto) 
+        REFERENCES Produto(id_produto),
+    CONSTRAINT chk_estoque_qtd CHECK (quantidade >= 0)    -- Não pode inserir quantidades negativas
+);
+
+-- 4. CLIENTE
+CREATE TABLE Cliente (
+    id_cliente      NUMBER GENERATED ALWAYS AS IDENTITY,
+    nome            VARCHAR2(100) NOT NULL,
+    cpf             VARCHAR2(11) NOT NULL,
+    telefone        VARCHAR2(15),
+    email           VARCHAR2(100),
+    endereco        VARCHAR2(200),
+    data_nascimento DATE NOT NULL,
+    data_cadastro   DATE DEFAULT SYSDATE NOT NULL,
+    CONSTRAINT pk_cliente PRIMARY KEY (id_cliente),
+    CONSTRAINT uk_cliente_cpf UNIQUE (cpf),               -- Não pode ter mais de um cliente com o mesmo CPF
+    CONSTRAINT chk_cliente_cpf_len CHECK (LENGTH(cpf) = 11)  -- Garante que o CPF tenha exatamente 11 caracteres
+);
+
+-- 5. VENDA
+CREATE TABLE Venda (
+    id_venda         NUMBER GENERATED ALWAYS AS IDENTITY,
+    id_cliente       NUMBER NOT NULL,
+    valor_venda      NUMBER(10,2) DEFAULT 0.00 NOT NULL,
+    data_venda       DATE DEFAULT SYSDATE NOT NULL,
+    entrega          VARCHAR2(1) DEFAULT 'N' NOT NULL,    -- Define se há entrega ('S' ou 'N')
+    endereco_entrega VARCHAR2(200),                       -- Endereço salvo no momento da venda
+    CONSTRAINT pk_venda PRIMARY KEY (id_venda),
+    CONSTRAINT fk_venda_cliente FOREIGN KEY (id_cliente) 
+        REFERENCES Cliente(id_cliente),
+    CONSTRAINT chk_venda_entrega_flag CHECK (entrega IN ('S', 'N')), -- Regra para aceitar apenas S ou N
+    CONSTRAINT chk_venda_endereco_logica CHECK (
+        (entrega = 'S' AND endereco_entrega IS NOT NULL) OR 
+        (entrega = 'N')
+    ) --Exige endereço apenas se houver entrega
+);
+
+-- 6. PRODUTO_VENDA (Itens da Venda)
+CREATE TABLE Produto_Venda (
+    id_venda       NUMBER NOT NULL,
+    id_produto     NUMBER NOT NULL,
+    quantidade     NUMBER NOT NULL,
+    preco_unitario NUMBER(10,2) NOT NULL,
+    CONSTRAINT pk_produto_venda PRIMARY KEY (id_venda, id_produto), 
+    CONSTRAINT fk_pv_venda FOREIGN KEY (id_venda) 
+        REFERENCES Venda(id_venda),
+    CONSTRAINT fk_pv_produto FOREIGN KEY (id_produto) 
+        REFERENCES Produto(id_produto),
+    CONSTRAINT chk_pv_qtd CHECK (quantidade > 0)          -- Quantidade vendida deve ser maior que zero
+);
+
+-- 7. PAGAMENTO
+CREATE TABLE Pagamento (
+    id_pagamento   NUMBER GENERATED ALWAYS AS IDENTITY,
+    id_venda       NUMBER NOT NULL,
+    tipo_pagamento VARCHAR2(50) NOT NULL,
+    status         VARCHAR2(30) NOT NULL,
+    parcela        NUMBER DEFAULT 1 NOT NULL,             -- Controle de parcelas preenchido pela Procedure
+    CONSTRAINT pk_pagamento PRIMARY KEY (id_pagamento),
+    CONSTRAINT fk_pagamento_venda FOREIGN KEY (id_venda) 
+        REFERENCES Venda(id_venda),
+    CONSTRAINT chk_pagamento_parcela CHECK (parcela > 0), -- Parcela não pode ser 0 ou negativa
+    CONSTRAINT chk_pagamento_status CHECK (status IN ('PENDENTE', 'APROVADO', 'CANCELADO', 'RECUSADO')) -- Padronização de status para evitar erros
+);
+--*******************************************************************************************************
+
+
+-- TRIGGERS
+-- 1: Validação de Idade (Mínimo de 15 anos)
+CREATE OR REPLACE TRIGGER trg_valida_idade_cliente 
+BEFORE INSERT OR UPDATE ON Cliente 
+FOR EACH ROW 
+BEGIN
+    -- Retorna a quantidade de meses entre a data de nascimento e atualmente, divide por 12 para achar os anos
+    IF MONTHS_BETWEEN(SYSDATE, :NEW.data_nascimento) / 12 < 15 THEN 
+        RAISE_APPLICATION_ERROR(-20001, 'O cliente deve ter no mínimo 15 anos para se cadastrar.'); -- Mensagem de erro
+    END IF;
+END;
+/
+
+-- 2: Baixa Automática de Estoque
+CREATE OR REPLACE TRIGGER trg_atualiza_estoque_venda
+AFTER INSERT ON Produto_Venda -- Executado depois que inserir dados na tabela Produto_Venda
+FOR EACH ROW --trigger deve ser executada  para cada linha afetada
+BEGIN
+    UPDATE Estoque 
+    SET quantidade = quantidade - :NEW.quantidade -- Subtrai a quantidade que acabou de ser vendida da quantidade atual
+    WHERE id_produto = :NEW.id_produto;           -- A baixa do estoque acontece apenas na linha do produto exato sendo vendido
+END;
+/
+
+-- 3: Validação de Estoque (Antes da Venda), impede a venda em caso de não houver estoque suficiente
+CREATE OR REPLACE TRIGGER trg_valida_estoque_venda
+BEFORE INSERT ON Produto_Venda
+FOR EACH ROW
+DECLARE
+    v_estoque_atual NUMBER;
+BEGIN
+    -- Quantidade total em estoque do produto que está sendo vendido
+    SELECT NVL(SUM(quantidade), 0) INTO v_estoque_atual --NVL transforma valores null em 0 para evitar erros de calculo
+    FROM Estoque
+    WHERE id_produto = :NEW.id_produto;
+
+    -- Se a quantidade solicitada for maior que o estoque atual, bloqueia a venda
+    IF v_estoque_atual < :NEW.quantidade THEN
+        RAISE_APPLICATION_ERROR(-20002, 'Estoque atual é insuficiente, a quantidade disponível é de: ' || v_estoque_atual);
+    END IF;
+END;
+/
+
+-- 4: Atualização Automática do Valor Total da Venda, soma automaticamente o valor dos itens (quantidade * preco_unitario) ao total da venda assim que os produtos são inseridos, atualizados ou removidos.
+CREATE OR REPLACE TRIGGER trg_atualiza_total_venda
+AFTER INSERT OR UPDATE OR DELETE ON Produto_Venda
+FOR EACH ROW
+BEGIN
+    -- EM caso de INSERIR um novo produto na venda, SOMA ao valor total
+    IF INSERTING THEN
+        UPDATE Venda
+        SET valor_venda = valor_venda + (:NEW.quantidade * :NEW.preco_unitario)
+        WHERE id_venda = :NEW.id_venda;
+    END IF;
+
+    -- em caso de ALTERAR a quantidade/preço, ajusta a diferença
+    IF UPDATING THEN
+        UPDATE Venda
+        SET valor_venda = valor_venda 
+                          - (:OLD.quantidade * :OLD.preco_unitario) 
+                          + (:NEW.quantidade * :NEW.preco_unitario)
+        WHERE id_venda = :NEW.id_venda;
+    END IF;
+
+    -- em caso de EXCLUIR o produto da venda, SUBTRAI do valor total
+    IF DELETING THEN
+        UPDATE Venda
+        SET valor_venda = valor_venda - (:OLD.quantidade * :OLD.preco_unitario)
+        WHERE id_venda = :OLD.id_venda;
+    END IF;
+END;
+/
+
+--5: Preenchimento Automático do Preço Unitário, ao inserir um item na Produto_Venda, o banco deve garantir que o valor cobrado seja o preço de tabela atual do Produto em caso de falha da aplicação.
+CREATE OR REPLACE TRIGGER trg_preenche_preco_unitario
+BEFORE INSERT ON Produto_Venda
+FOR EACH ROW
+BEGIN
+    -- Se a aplicação que o usuario estiver utilizando anão enviar o preço unitário, busca o preço atual na tabela Produto
+    IF :NEW.preco_unitario IS NULL THEN
+        SELECT preco INTO :NEW.preco_unitario
+        FROM Produto
+        WHERE id_produto = :NEW.id_produto;
+    END IF;
+END;
+/
+
+--6: Bloqueio de Alteração em Vendas Pagas, itens de uma venda nunca podem ser alterados se o pagamento já foi aprovado.
+CREATE OR REPLACE TRIGGER trg_bloqueia_venda_paga
+BEFORE INSERT OR UPDATE OR DELETE ON Produto_Venda
+FOR EACH ROW
+DECLARE
+    v_status_pagamento VARCHAR2(30);
+    v_id_venda NUMBER;
+BEGIN
+    -- Pega o ID da venda independentemente do tipo de operação
+    IF INSERTING OR UPDATING THEN
+        v_id_venda := :NEW.id_venda;
+    ELSE
+        v_id_venda := :OLD.id_venda;
+    END IF;
+
+    -- Verifica se existe um pagamento APROVADO para esta venda
+    BEGIN
+        SELECT status INTO v_status_pagamento
+        FROM Pagamento
+        WHERE id_venda = v_id_venda 
+          AND UPPER(status) = 'APROVADO'
+        FETCH FIRST 1 ROWS ONLY; -- Garante que traga apenas 1 linha
+        
+        -- Se encontrou status aprovado, levanta erro e bloqueia a ação na Produto_Venda
+        IF v_status_pagamento IS NOT NULL THEN
+            RAISE_APPLICATION_ERROR(-20003, 'Operação não permitida: Esta venda já possui um pagamento APROVADO.');
+        END IF;
+        
+    EXCEPTION
+        WHEN NO_DATA_FOUND THEN
+            NULL; --Se o pagamento não foi aprovado, permite alteração
+    END;
+END;
+/
+
+--*******************************************************************************************************
+-- PROCEDURES
+-- 1: Processar Venda Completa
+-- Procedure: Processar Venda Completa(TRANSAÇÂO)
+CREATE OR REPLACE PROCEDURE prc_realizar_venda (
+    p_id_cliente     IN NUMBER,
+    p_id_produto     IN NUMBER,
+    p_quantidade     IN NUMBER,
+    p_preco_unitario IN NUMBER,
+    p_tipo_pagamento IN VARCHAR2,
+    p_status_pagto   IN VARCHAR2,
+    p_parcelas       IN NUMBER DEFAULT 1,     
+    p_entrega        IN VARCHAR2,             
+    p_endereco_venda IN VARCHAR2 DEFAULT NULL
+) AS
+    v_valor_total   NUMBER(10,2);
+    v_id_venda      NUMBER;
+    v_estoque_atual NUMBER;
+BEGIN
+    -- Ponto de restauração 
+    SAVEPOINT sp_inicio_venda;
+
+    -- 1 Verifica estoque
+    SELECT quantidade INTO v_estoque_atual
+    FROM Estoque
+    WHERE id_produto = p_id_produto;
+
+    IF v_estoque_atual < p_quantidade THEN
+        RAISE_APPLICATION_ERROR(-20002, 'Estoque insuficiente para este produto.');
+    END IF;
+
+    -- 2 Valida endereço se for entrega
+    IF p_entrega = 'S' AND p_endereco_venda IS NULL THEN
+        RAISE_APPLICATION_ERROR(-20003, 'Para vendas com entrega, o endereço é obrigatório.');
+    END IF;
+
+    -- 3 Calcula total
+    v_valor_total := p_quantidade * p_preco_unitario;
+
+    -- 4 Grava Venda
+    INSERT INTO Venda (id_cliente, valor_venda, data_venda, entrega, endereco_entrega)
+    VALUES (p_id_cliente, v_valor_total, SYSDATE, p_entrega, p_endereco_venda)
+    RETURNING id_venda INTO v_id_venda;
+
+    -- 5 Grava Itens da Venda (Dispara a Trigger de Estoque)
+    INSERT INTO Produto_Venda (id_venda, id_produto, quantidade, preco_unitario)
+    VALUES (v_id_venda, p_id_produto, p_quantidade, p_preco_unitario);
+
+    -- 6 Grava Pagamento
+    INSERT INTO Pagamento (id_venda, tipo_pagamento, status, parcela)
+    VALUES (v_id_venda, p_tipo_pagamento, UPPER(p_status_pagto), p_parcelas);
+
+    -- SUCESSO: Confirma a transação definitivamente no banco
+    COMMIT;
+    DBMS_OUTPUT.PUT_LINE('Transação concluída com sucesso. ID da Venda: ' || v_id_venda);
+
+EXCEPTION
+    WHEN NO_DATA_FOUND THEN
+        -- Desfaz a transação apenas até o SAVEPOINT
+        ROLLBACK TO sp_inicio_venda;
+        DBMS_OUTPUT.PUT_LINE('Transação desfeita: Produto não encontrado no estoque.');
+    WHEN OTHERS THEN
+        -- Desfaz a transação apenas até o SAVEPOINT
+        ROLLBACK TO sp_inicio_venda;
+        DBMS_OUTPUT.PUT_LINE('Transação cancelada. Erro: ' || SQLERRM); 
+END;
+/
+
+-- 2: Auditoria Diária de Vendas
+CREATE OR REPLACE PROCEDURE prc_auditoria_valores_venda AS
+    -- cursor para buscar vendas dos últimos 7 dias
+    CURSOR c_vendas IS
+        SELECT id_venda, valor_venda, data_venda
+        FROM Venda
+        WHERE data_venda >= TRUNC(SYSDATE) - 7;
+        
+    v_soma_itens NUMBER(10,2);
+    v_inconsistencias NUMBER := 0;
+BEGIN
+    DBMS_OUTPUT.PUT_LINE('--- Iniciando Auditoria de Vendas ---');
+    
+    -- Loop percorrendo cada linha retornada pelo cursor
+    FOR r_venda IN c_vendas LOOP
+        -- Calcula a soma real dos itens para a venda atual do cursor
+        SELECT NVL(SUM(quantidade * preco_unitario), 0)
+        INTO v_soma_itens
+        FROM Produto_Venda
+        WHERE id_venda = r_venda.id_venda;
+
+        -- Validação: Compara o cabeçalho com a soma dos itens
+        IF r_venda.valor_venda != v_soma_itens THEN
+            v_inconsistencias := v_inconsistencias + 1;
+            DBMS_OUTPUT.PUT_LINE('ALERTA! Venda ID: ' || r_venda.id_venda || 
+                                 ' | Valor Registrado: ' || r_venda.valor_venda || 
+                                 ' | Soma Real dos Itens: ' || v_soma_itens);
+        END IF;
+    END LOOP;
+
+    IF v_inconsistencias = 0 THEN
+        DBMS_OUTPUT.PUT_LINE('Auditoria concluída: Nenhuma inconsistência de valores encontrada.');
+    ELSE
+        DBMS_OUTPUT.PUT_LINE('Auditoria concluída: ' || v_inconsistencias || ' erro(s) encontrado(s).');
+    END IF;
+END;
+/
+
+-- 3: Cancelamento Automático e Estorno de Estoque
+CREATE OR REPLACE PROCEDURE prc_cancela_pendentes_expirados AS
+    -- Cursor Principal: Busca pagamentos pendentes de vendas com mais de 3 dias
+    CURSOR c_pagamentos_pendentes IS
+        SELECT p.id_pagamento, p.id_venda, v.data_venda
+        FROM Pagamento p
+        JOIN Venda v ON p.id_venda = v.id_venda
+        WHERE p.status = 'PENDENTE'
+          AND v.data_venda < SYSDATE - 3;
+
+    -- Cursor Secundário Parametrizado: Busca os itens de uma venda específica
+    CURSOR c_itens_venda(p_id_venda NUMBER) IS
+        SELECT id_produto, quantidade
+        FROM Produto_Venda
+        WHERE id_venda = p_id_venda;
+        
+    v_qtd_canceladas NUMBER := 0;
+BEGIN
+    DBMS_OUTPUT.PUT_LINE('--- Iniciando Limpeza de Pagamentos Pendentes ---');
+
+    -- Loop no cursor principal (Vendas não pagas)
+    FOR r_pag IN c_pagamentos_pendentes LOOP
+        
+        -- 1. Atualiza o status do pagamento para CANCELADO
+        UPDATE Pagamento
+        SET status = 'CANCELADO'
+        WHERE id_pagamento = r_pag.id_pagamento;
+
+        -- 2. Loop no cursor secundário para devolver os itens ao estoque
+        -- Passamos o ID da venda atual do cursor principal como parâmetro
+        FOR r_item IN c_itens_venda(r_pag.id_venda) LOOP
+            UPDATE Estoque
+            SET quantidade = quantidade + r_item.quantidade
+            WHERE id_produto = r_item.id_produto;
+        END LOOP;
+
+        v_qtd_canceladas := v_qtd_canceladas + 1;
+        DBMS_OUTPUT.PUT_LINE('Venda ID ' || r_pag.id_venda || ' cancelada. Estoque restaurado.');
+    END LOOP;
+
+    -- Efetiva todas as alterações desta rotina de uma vez
+    COMMIT;
+    DBMS_OUTPUT.PUT_LINE('Total de vendas canceladas: ' || v_qtd_canceladas);
+
+EXCEPTION
+    WHEN OTHERS THEN
+        ROLLBACK;
+        DBMS_OUTPUT.PUT_LINE('Erro durante a varredura de cancelamentos: ' || SQLERRM);
+END;
+/
+
+--*******************************************************************************************************
+-- DCL: CONTROLE DE ACESSO E SEGURANÇA
+
+-- Criação de Papéis
+CREATE ROLE role_gerente;
+CREATE ROLE role_caixa;
+
+-- Concedendo privilégios ao Gerente
+GRANT ALL PRIVILEGES ON Cliente TO role_gerente;
+GRANT ALL PRIVILEGES ON Produto TO role_gerente;
+GRANT ALL PRIVILEGES ON Venda TO role_gerente;
+GRANT ALL PRIVILEGES ON Estoque TO role_gerente;
+
+-- Concedendo privilégios limitados ao Caixa (Apenas leitura de produtos e inserção de vendas)
+GRANT SELECT ON Produto TO role_caixa;
+GRANT SELECT, INSERT, UPDATE ON Cliente TO role_caixa;
+GRANT SELECT, INSERT ON Venda TO role_caixa;
+GRANT SELECT, INSERT ON Produto_Venda TO role_caixa;
+GRANT SELECT, INSERT ON Pagamento TO role_caixa;
+
+-- Revogando um privilégio 
+REVOKE DELETE ON Cliente FROM role_caixa;
+
+-- Criando usuários e associando privilégioas
+CREATE USER user_joao IDENTIFIED BY "senha123";
+GRANT role_gerente TO user_joao;
+CREATE USER user_maria IDENTIFIED BY "senha456";
+GRANT role_caixa TO user_maria; 
+--*******************************************************************************************************
+
+
+--INSERINDO REGISTROS NO BANCO
+-- =================================================================================
+-- 1. INSERINDO FORNECEDORES
+INSERT INTO Fornecedor (nome_fornecedor, cnpj, telefone, email, endereco) 
+VALUES ('Tech Distribuidora Ltda', '12345678000199', '11988887777', 'contato@techdist.com', 'Av. Paulista, 1000 - São Paulo/SP');
+
+INSERT INTO Fornecedor (nome_fornecedor, cnpj, telefone, email, endereco) 
+VALUES ('Global Alimentos S.A.', '98765432000188', '2125554433', 'vendas@globalalimentos.com', 'Rua Riachuelo, 45 - Rio de Janeiro/RJ');
+
+
+-- =================================================================================
+-- 2. INSERINDO PRODUTOS
+-- Vinculados ao Fornecedor 1 (Tech Distribuidora)
+INSERT INTO Produto (id_fornecedor, marca, categoria, preco) 
+VALUES (1, 'Logitech', 'Periféricos', 150.00); -- id_produto: 1
+
+INSERT INTO Produto (id_fornecedor, marca, categoria, preco) 
+VALUES (1, 'Samsung', 'Monitores', 899.90); -- id_produto: 2
+
+-- Vinculados ao Fornecedor 2 (Global Alimentos)
+INSERT INTO Produto (id_fornecedor, marca, categoria, preco) 
+VALUES (2, 'Nestlé', 'Alimentos', 8.50); -- id_produto: 3
+
+
+-- =================================================================================
+-- 3. INSERINDO ESTOQUE
+-- A Trigger 3 valida se há estoque no momento da venda. 
+-- Precisamos abastecer o estoque primeiro.
+INSERT INTO Estoque (id_produto, quantidade) VALUES (1, 50);  -- 50 Mouses Logitech
+INSERT INTO Estoque (id_produto, quantidade) VALUES (2, 15);  -- 15 Monitores Samsung
+INSERT INTO Estoque (id_produto, quantidade) VALUES (3, 200); -- 200 Chocolates Nestlé
+
+
+-- =================================================================================
+-- 4. INSERINDO CLIENTES
+-- Cliente 1: Maior de 15 anos (Passa na Trigger 1)
+INSERT INTO Cliente (nome, cpf, telefone, email, endereco, data_nascimento) 
+VALUES ('Carlos Silva', '11122233344', '11977776666', 'carlos@email.com', 'Rua das Flores, 123', TO_DATE('1990-05-15', 'YYYY-MM-DD'));
+
+-- Cliente 2: Maior de 15 anos (Passa na Trigger 1)
+INSERT INTO Cliente (nome, cpf, telefone, email, endereco, data_nascimento) 
+VALUES ('Ana Souza', '55566677788', '11966665555', 'ana@email.com', 'Rua Amazonas, 789', TO_DATE('2005-10-20', 'YYYY-MM-DD'));
+
+
+-- =================================================================================
+-- 5. INSERINDO VENDAS, ITENS E PAGAMENTOS
+
+-- Venda Direta via Comandos SQL (fluxo automático das Triggers)
+-----------------------------------------------------------------------------------
+
+-- Cria uma venda sem entrega
+INSERT INTO Venda (id_cliente, entrega) 
+VALUES (1, 'N'); -- id_venda: 1
+
+-- Inserir os itens. 
+-- Isso vai disparar:
+--   - trg_preenche_preco_unitario (se omitirmos ou testarmos o nulo, mas aqui passaremos direto)
+--   - trg_valida_estoque_venda (vai checar se há estoque)
+--   - trg_atualiza_estoque_venda (vai dar baixa no estoque automaticamente)
+--   - trg_atualiza_total_venda (vai somar o valor no cabeçalho da tabela Venda)
+INSERT INTO Produto_Venda (id_venda, id_produto, quantidade, preco_unitario) 
+VALUES (1, 1, 2, 150.00); -- 2 Mouses Logitech (Total: 300.00)
+
+INSERT INTO Produto_Venda (id_venda, id_produto, quantidade, preco_unitario) 
+VALUES (1, 3, 10, 8.50);  -- 10 Chocolates Nestlé (Total: 85.00)
+
+-- Passo 3: Registrar o pagamento
+INSERT INTO Pagamento (id_venda, tipo_pagamento, status, parcela) 
+VALUES (1, 'CARTAO_CREDITO', 'APROVADO', 2);
+
+
+-----------------------------------------------------------------------------------
+-- Venda com Entrega (Testando a validação de endereço obrigatório)
+INSERT INTO Venda (id_cliente, entrega, endereco_entrega) 
+VALUES (2, 'S', 'Rua das Palmeiras, 456 - Bloco B'); -- id_venda: 2
+
+INSERT INTO Produto_Venda (id_venda, id_produto, quantidade, preco_unitario) 
+VALUES (2, 2, 1, 899.90); -- 1 Monitor Samsung
+
+INSERT INTO Pagamento (id_venda, tipo_pagamento, status, parcela) 
+VALUES (2, 'PIX', 'PENDENTE', 1);
+
+COMMIT;
+
+-----------------------------------------------------------------------------------
+-- Tentativa de inserir um cliente menor de idade
+
+INSERT INTO Cliente (nome, cpf, telefone, email, endereco, data_nascimento) 
+VALUES ('Carlos Silva', '11122233344', '11977776666', 'carlos@email.com', 'Rua das Flores, 123', TO_DATE('
+2015-05-15', 'YYYY-MM-DD'));
+
+-- Tentativas de modificar uma venda ja feita
+
+-- TENTATIVA 1: Tentar alterar a quantidade de um produto na venda já aprovada
+UPDATE Produto_Venda 
+SET quantidade = 5 
+WHERE id_venda = 1 AND id_produto = 1;
+
+-- TENTATIVA 2: Tentar inserir um novo produto na venda já aprovada
+INSERT INTO Produto_Venda (id_venda, id_produto, quantidade, preco_unitario) 
+VALUES (1, 2, 1, 899.90);
+
+-- TENTATIVA 3: Tentar excluir um produto da venda já aprovada
+DELETE FROM Produto_Venda 
+WHERE id_venda = 1 AND id_produto = 3;
+
+
+

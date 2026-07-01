@@ -518,5 +518,47 @@ VALUES (1, 2, 1, 899.90);
 DELETE FROM Produto_Venda 
 WHERE id_venda = 1 AND id_produto = 3;
 
+-----------------------------------------------------------------------------------
+-- Tentando vender 20 monitores (mais do que existe no estoque)
+INSERT INTO Produto_Venda (id_venda, id_produto, quantidade, preco_unitario) 
+VALUES (2, 2, 20, 899.90);
+
+-----------------------------------------------------------------------------------
+--Preço Automático e Soma do Carrinho (Triggers 4 e 5)
+
+-- 1. Criar uma nova venda vazia 
+INSERT INTO Venda (id_cliente, entrega) VALUES (1, 'N');
+
+-- 2. Inserir 5 chocolates (Produto 3), mas mandamos o preço como NULL 
+INSERT INTO Produto_Venda (id_venda, id_produto, quantidade, preco_unitario) 
+VALUES (3, 3, 5, NULL); 
+
+-- 3. Vamos conferir se as triggers foram acionadas:
+SELECT id_produto, quantidade, preco_unitario FROM Produto_Venda WHERE id_venda = 3;
+-- O banco deve ter preenchido 8.50 automaticamente.
+
+SELECT id_venda, valor_venda FROM Venda WHERE id_venda = 3;
+-- O banco deve ter calculado o total: 5 * 8.50 = 42.50.
+
+-----------------------------------------------------------------------------------
+--Limpeza de Vendas Pendentes (Procedure 3)
+-- 1. forçar a data da Venda 2 (que está PENDENTE) para 5 dias no passado
+UPDATE Venda SET data_venda = SYSDATE - 5 WHERE id_venda = 2;
+
+-- 2. Conferir o estoque do Monitor (Produto 2) antes da rotina
+SELECT quantidade AS estoque_antes FROM Estoque WHERE id_produto = 2;
+
+-- 3. Rodar a procedure de auditoria/limpeza
+BEGIN
+    prc_cancela_pendentes_expirados;
+END;
+/
+
+-- 4. Conferir o resultado
+SELECT status FROM Pagamento WHERE id_venda = 2; 
+-- O status deve ter mudado para 'CANCELADO'
+
+SELECT quantidade AS estoque_depois FROM Estoque WHERE id_produto = 2;
+-- O monitor que estava reservado para essa venda deve ter voltado para a quantidade disponível.
 
 
